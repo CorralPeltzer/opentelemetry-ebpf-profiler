@@ -30,6 +30,7 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/internal/perfutil"
 	"go.opentelemetry.io/ebpf-profiler/interpreter/interpreterconfig"
 	"go.opentelemetry.io/ebpf-profiler/process"
+	"go.opentelemetry.io/ebpf-profiler/pyroscope/dynamicprofiling"
 
 	"go.opentelemetry.io/ebpf-profiler/kallsyms"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
@@ -232,6 +233,7 @@ func (t *Tracer) signalDone() {
 }
 
 type Config struct {
+	Policy dynamicprofiling.Policy
 	// ExecutableReporter allows to configure a ExecutableReporter to hook seen executables.
 	// NOTE: This is used by external implementations embedding opentelemtry-ebpf-profiler.
 	ExecutableReporter reporter.ExecutableReporter
@@ -365,6 +367,7 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 		IncludeEnvVars:        cfg.IncludeEnvVars,
 		ProcessMetaEnrichers:  cfg.ProcessMetaEnrichers,
 		Origins:               origins,
+		Policy:                cfg.Policy,
 	})
 	if err != nil {
 		lifecycleCancel()
