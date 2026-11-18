@@ -32,7 +32,8 @@ import "C"
 // ebpfMapsCoredump implements the Stack Delta Manager and the Interpreter Manager
 // required EbpfMaps interfaces to access the core dump.
 type ebpfMapsCoredump struct {
-	ctx *ebpfContext
+	ctx                  *ebpfContext
+	interpreterRangeKeys map[host.FileID][]support.InterpreterRange
 }
 
 var _ interpreter.EbpfHandler = &ebpfMapsCoredump{}
@@ -46,6 +47,36 @@ func (emc *ebpfMapsCoredump) CollectMetrics() []metrics.Metric {
 
 func (emc *ebpfMapsCoredump) UpdateInterpreterOffsets(ebpfProgIndex uint16,
 	fileID host.FileID, offsetRanges []util.Range) error {
+	if len(offsetRanges) > 2 {
+		key, value, err := pmebpf.InterpreterOffsetKeyValue(ebpfProgIndex, fileID,
+			offsetRanges[:2])
+		if err != nil {
+			return err
+		}
+		value.Use_interpreter_ranges = 1
+		emc.ctx.addMap(unsafe.Pointer(&C.interpreter_offsets), C.u64(key),
+			pfunsafe.FromPointer(&value))
+
+		if emc.interpreterRangeKeys == nil {
+			emc.interpreterRangeKeys = make(map[host.FileID][]support.InterpreterRange)
+		}
+		var keys []support.InterpreterRange
+		for _, offsetRange := range offsetRanges {
+			prefixes, err := lpm.CalculatePrefixList(offsetRange.Start, offsetRange.End)
+			if err != nil {
+				return err
+			}
+			for _, prefix := range prefixes {
+				key := pmebpf.InterpreterRangeKey(fileID, prefix)
+				emc.ctx.addMap(unsafe.Pointer(&C.interpreter_ranges), key,
+					pfunsafe.FromPointer(&ebpfProgIndex))
+				keys = append(keys, key)
+			}
+		}
+		emc.interpreterRangeKeys[fileID] = keys
+		return nil
+	}
+
 	key, value, err := pmebpf.InterpreterOffsetKeyValue(ebpfProgIndex, fileID, offsetRanges)
 	if err != nil {
 		return err
@@ -56,17 +87,25 @@ func (emc *ebpfMapsCoredump) UpdateInterpreterOffsets(ebpfProgIndex uint16,
 
 func (emc *ebpfMapsCoredump) DeleteInterpreterOffsets(fileID host.FileID) error {
 	emc.ctx.delMap(unsafe.Pointer(&C.interpreter_offsets), C.u64(fileID))
+	for _, rangeKey := range emc.interpreterRangeKeys[fileID] {
+		emc.ctx.delMap(unsafe.Pointer(&C.interpreter_ranges), rangeKey)
+	}
+	delete(emc.interpreterRangeKeys, fileID)
 	return nil
 }
 
 // leftoverInterpreterOffsets logs the entries left in interpreter_offsets and
-// returns their count.
+// interpreter_ranges and returns their combined count.
 func (ec *ebpfContext) leftoverInterpreterOffsets() int {
 	entries := ec.maps[unsafe.Pointer(&C.interpreter_offsets)]
 	for key := range entries {
 		log.Infof("interpreter_offsets entry left for file ID 0x%x", key)
 	}
-	return len(entries)
+	rangeEntries := ec.maps[unsafe.Pointer(&C.interpreter_ranges)]
+	for key := range rangeEntries {
+		log.Infof("interpreter_ranges entry left for key %+v", key)
+	}
+	return len(entries) + len(rangeEntries)
 }
 
 type procDataMap struct {

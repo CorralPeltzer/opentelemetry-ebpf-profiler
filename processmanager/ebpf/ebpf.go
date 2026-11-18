@@ -43,6 +43,7 @@ const (
 type ebpfMapsImpl struct {
 	// Interpreter related eBPF maps
 	InterpreterOffsets *cebpf.Map `name:"interpreter_offsets"`
+	InterpreterRanges  *cebpf.Map `name:"interpreter_ranges"`
 	PerlProcs          *cebpf.Map `name:"perl_procs"`
 	PyProcs            *cebpf.Map `name:"py_procs"`
 	HotspotProcs       *cebpf.Map `name:"hotspot_procs"`
@@ -67,6 +68,9 @@ type ebpfMapsImpl struct {
 	errCounterLock sync.Mutex
 	errCounter     map[metrics.MetricID]int64
 
+	interpreterRangesLock sync.Mutex
+	interpreterRangeKeys  map[host.FileID][]support.InterpreterRange
+
 	// Support for batch operations on LPM eBPF maps was only
 	// introduced with Linux kernel 5.13.
 	hasLPMTrieBatchOperations bool
@@ -86,6 +90,7 @@ func LoadMaps(ctx context.Context, interpretersConfig interpreterconfig.Config,
 	maps map[string]*cebpf.Map, stackdeltaInnerMapSpec *cebpf.MapSpec) (ebpfapi.EbpfHandler, error) {
 	impl := &ebpfMapsImpl{
 		stackdeltaInnerMapTemplate: stackdeltaInnerMapSpec,
+		interpreterRangeKeys:       make(map[host.FileID][]support.InterpreterRange),
 	}
 	impl.errCounter = make(map[metrics.MetricID]int64)
 
@@ -132,6 +137,61 @@ func LoadMaps(ctx context.Context, interpretersConfig interpreterconfig.Config,
 func (impl *ebpfMapsImpl) UpdateInterpreterOffsets(ebpfProgIndex uint16, fileID host.FileID,
 	offsetRanges []util.Range,
 ) error {
+	if len(offsetRanges) > 2 {
+		key, value, err := ebpfapi.InterpreterOffsetKeyValue(ebpfProgIndex, fileID,
+			offsetRanges[:2])
+		if err != nil {
+			return err
+		}
+		value.Use_interpreter_ranges = 1
+
+		keys := make([]support.InterpreterRange, 0, len(offsetRanges))
+		for _, offsetRange := range offsetRanges {
+			prefixes, err := lpm.CalculatePrefixList(offsetRange.Start, offsetRange.End)
+			if err != nil {
+				return err
+			}
+			for _, prefix := range prefixes {
+				keys = append(keys, ebpfapi.InterpreterRangeKey(fileID, prefix))
+			}
+		}
+
+		inserted := make([]support.InterpreterRange, 0, len(keys))
+		for _, rangeKey := range keys {
+			if err := impl.InterpreterRanges.Update(unsafe.Pointer(&rangeKey),
+				unsafe.Pointer(&ebpfProgIndex), cebpf.UpdateAny); err != nil {
+				_ = impl.deleteInterpreterRangeKeys(inserted)
+				return fmt.Errorf("failed to place exact interpreter range in map: %v", err)
+			}
+			inserted = append(inserted, rangeKey)
+		}
+
+		if err := impl.InterpreterOffsets.Update(unsafe.Pointer(&key), unsafe.Pointer(&value),
+			cebpf.UpdateAny); err != nil {
+			_ = impl.deleteInterpreterRangeKeys(inserted)
+			return fmt.Errorf("failed to place interpreter range in map: %v", err)
+		}
+
+		impl.interpreterRangesLock.Lock()
+		oldKeys := impl.interpreterRangeKeys[fileID]
+		impl.interpreterRangeKeys[fileID] = inserted
+		impl.interpreterRangesLock.Unlock()
+		if len(oldKeys) > 0 {
+			newSet := make(map[support.InterpreterRange]struct{}, len(inserted))
+			for _, k := range inserted {
+				newSet[k] = struct{}{}
+			}
+			var stale []support.InterpreterRange
+			for _, k := range oldKeys {
+				if _, keep := newSet[k]; !keep {
+					stale = append(stale, k)
+				}
+			}
+			_ = impl.deleteInterpreterRangeKeys(stale)
+		}
+		return nil
+	}
+
 	key, value, err := ebpfapi.InterpreterOffsetKeyValue(ebpfProgIndex, fileID, offsetRanges)
 	if err != nil {
 		return err
@@ -141,17 +201,53 @@ func (impl *ebpfMapsImpl) UpdateInterpreterOffsets(ebpfProgIndex uint16, fileID 
 		// TODO: Used to be log.Fatalf, revisit if needed
 		return fmt.Errorf("failed to place interpreter range in map: %v", err)
 	}
+	impl.interpreterRangesLock.Lock()
+	oldKeys := impl.interpreterRangeKeys[fileID]
+	delete(impl.interpreterRangeKeys, fileID)
+	impl.interpreterRangesLock.Unlock()
+	_ = impl.deleteInterpreterRangeKeys(oldKeys)
 
 	return nil
+}
+
+func (impl *ebpfMapsImpl) deleteInterpreterRangeKeys(keys []support.InterpreterRange) error {
+	if len(keys) == 0 || impl.InterpreterRanges == nil {
+		return nil
+	}
+	if impl.hasLPMTrieBatchOperations {
+		if _, err := impl.InterpreterRanges.BatchDelete(
+			ptrCastMarshaler[support.InterpreterRange](keys), nil); err == nil {
+			return nil
+		}
+	}
+	var combinedErr error
+	for _, rangeKey := range keys {
+		if err := impl.InterpreterRanges.Delete(unsafe.Pointer(&rangeKey)); err != nil &&
+			!errors.Is(err, cebpf.ErrKeyNotExist) {
+			combinedErr = errors.Join(combinedErr, err)
+		}
+	}
+	return combinedErr
 }
 
 // DeleteInterpreterOffsets removes the entry of fileID from the eBPF map interpreterOffsets.
 func (impl *ebpfMapsImpl) DeleteInterpreterOffsets(fileID host.FileID) error {
 	key := uint64(fileID)
-	if err := impl.InterpreterOffsets.Delete(unsafe.Pointer(&key)); err != nil {
-		return fmt.Errorf("failed to remove interpreter range from map: %w", err)
+	offsetErr := impl.InterpreterOffsets.Delete(unsafe.Pointer(&key))
+	if offsetErr != nil {
+		offsetErr = fmt.Errorf("failed to remove interpreter range from map: %w", offsetErr)
 	}
-	return nil
+
+	impl.interpreterRangesLock.Lock()
+	keys := impl.interpreterRangeKeys[fileID]
+	delete(impl.interpreterRangeKeys, fileID)
+	impl.interpreterRangesLock.Unlock()
+
+	rangesErr := impl.deleteInterpreterRangeKeys(keys)
+	if rangesErr != nil {
+		rangesErr = fmt.Errorf("failed to remove exact interpreter ranges from map: %w", rangesErr)
+	}
+	return errors.Join(offsetErr, rangesErr)
 }
 
 // getInterpreterTypeMap returns the eBPF map for the given typ
